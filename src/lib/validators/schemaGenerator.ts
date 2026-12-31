@@ -3,7 +3,7 @@ import { z } from 'zod';
 export interface FieldConfig {
   name: string;
   label?: string;
-  type: 'text' | 'number' | 'email' | 'select' | 'checkbox' | 'boolean' | string;
+  type: 'text' | 'textarea' | 'number' | 'email' | 'select' | 'checkbox' | 'boolean' | 'date' | 'datetime' | 'url' | string;
   required?: boolean;
   minLength?: number;
   maxLength?: number;
@@ -26,49 +26,91 @@ export function generateZodSchema(fields: FieldConfig[]): z.ZodObject<any> {
     const shape: Record<string, z.ZodTypeAny> = {};
 
     if (!Array.isArray(fields)) {
-      return z.object({});
+      return z.object({}).passthrough();
     }
 
     for (const field of fields) {
-      if (!field.name) continue;
+      if (!field.name || typeof field.name !== 'string') continue;
 
+      const fieldLabel = field.label || field.name;
       let fieldSchema: z.ZodTypeAny;
 
       // Compile types
       switch (field.type) {
         case 'number': {
-          let numSchema = z.coerce.number({
-            message: `${field.label || field.name} must be a number`,
-          });
+          let numSchema = z.coerce
+            .number({
+              message: `${fieldLabel} must be a number`,
+            })
+            .refine((val) => !Number.isNaN(val) && Number.isFinite(val), {
+              message: `${fieldLabel} must be a valid finite number`,
+            });
+
           if (field.min !== undefined && field.min !== null && !isNaN(Number(field.min))) {
-            numSchema = numSchema.min(Number(field.min), { message: `${field.label || field.name} must be at least ${field.min}` });
+            const minVal = Number(field.min);
+            numSchema = numSchema.refine((val) => val >= minVal, {
+              message: `${fieldLabel} must be at least ${minVal}`,
+            });
           }
           if (field.max !== undefined && field.max !== null && !isNaN(Number(field.max))) {
-            numSchema = numSchema.max(Number(field.max), { message: `${field.label || field.name} must be at most ${field.max}` });
+            const maxVal = Number(field.max);
+            numSchema = numSchema.refine((val) => val <= maxVal, {
+              message: `${fieldLabel} must be at most ${maxVal}`,
+            });
           }
           fieldSchema = numSchema;
           break;
         }
 
         case 'email': {
-          let emailSchema = z.string().email({ message: `Invalid email address format for ${field.label || field.name}` });
+          let emailSchema = z.string().email({ message: `Invalid email address format for ${fieldLabel}` });
           if (field.minLength !== undefined && field.minLength !== null && !isNaN(Number(field.minLength))) {
-            emailSchema = emailSchema.min(Number(field.minLength), { message: `${field.label || field.name} must be at least ${field.minLength} characters` });
+            emailSchema = emailSchema.min(Number(field.minLength), {
+              message: `${fieldLabel} must be at least ${field.minLength} characters`,
+            });
           }
           if (field.maxLength !== undefined && field.maxLength !== null && !isNaN(Number(field.maxLength))) {
-            emailSchema = emailSchema.max(Number(field.maxLength), { message: `${field.label || field.name} must be at most ${field.maxLength} characters` });
+            emailSchema = emailSchema.max(Number(field.maxLength), {
+              message: `${fieldLabel} must be at most ${field.maxLength} characters`,
+            });
           }
           fieldSchema = emailSchema;
           break;
         }
 
+        case 'url': {
+          let urlSchema = z.string().url({ message: `Invalid URL format for ${fieldLabel}` });
+          if (field.maxLength !== undefined && field.maxLength !== null && !isNaN(Number(field.maxLength))) {
+            urlSchema = urlSchema.max(Number(field.maxLength), {
+              message: `${fieldLabel} must be at most ${field.maxLength} characters`,
+            });
+          }
+          fieldSchema = urlSchema;
+          break;
+        }
+
+        case 'date':
+        case 'datetime': {
+          const dateSchema = z.string().refine(
+            (val) => {
+              if (!val) return true;
+              return !isNaN(Date.parse(val));
+            },
+            { message: `${fieldLabel} must be a valid date string` }
+          );
+          fieldSchema = dateSchema;
+          break;
+        }
+
         case 'select': {
           if (Array.isArray(field.options) && field.options.length > 0) {
-            // Zod enum requires a non-empty array of strings
-            const validOptions = field.options.filter(opt => typeof opt === 'string' && opt.trim() !== '');
+            // Deduplicate and filter out empty non-string options
+            const validOptions = Array.from(
+              new Set(field.options.filter((opt) => typeof opt === 'string' && opt.trim() !== ''))
+            );
             if (validOptions.length > 0) {
               fieldSchema = z.enum(validOptions as [string, ...string[]], {
-                message: `Please select a valid option for ${field.label || field.name}`,
+                message: `Please select a valid option for ${fieldLabel}`,
               });
             } else {
               fieldSchema = z.string();
@@ -82,19 +124,24 @@ export function generateZodSchema(fields: FieldConfig[]): z.ZodObject<any> {
         case 'checkbox':
         case 'boolean': {
           fieldSchema = z.boolean({
-            message: `${field.label || field.name} must be yes or no`,
+            message: `${fieldLabel} must be yes or no`,
           });
           break;
         }
 
+        case 'textarea':
         case 'text':
         default: {
           let strSchema = z.string();
           if (field.minLength !== undefined && field.minLength !== null && !isNaN(Number(field.minLength))) {
-            strSchema = strSchema.min(Number(field.minLength), { message: `${field.label || field.name} must be at least ${field.minLength} characters` });
+            strSchema = strSchema.min(Number(field.minLength), {
+              message: `${fieldLabel} must be at least ${field.minLength} characters`,
+            });
           }
           if (field.maxLength !== undefined && field.maxLength !== null && !isNaN(Number(field.maxLength))) {
-            strSchema = strSchema.max(Number(field.maxLength), { message: `${field.label || field.name} must be at most ${field.maxLength} characters` });
+            strSchema = strSchema.max(Number(field.maxLength), {
+              message: `${fieldLabel} must be at most ${field.maxLength} characters`,
+            });
           }
           fieldSchema = strSchema;
           break;
@@ -105,8 +152,8 @@ export function generateZodSchema(fields: FieldConfig[]): z.ZodObject<any> {
       if (!field.required) {
         fieldSchema = fieldSchema.optional().nullable().or(z.literal(''));
       } else {
-        if (field.type === 'text' || field.type === 'email') {
-          fieldSchema = (fieldSchema as z.ZodString).min(1, { message: `${field.label || field.name} is required` });
+        if (field.type === 'text' || field.type === 'textarea' || field.type === 'email' || field.type === 'url') {
+          fieldSchema = (fieldSchema as z.ZodString).min(1, { message: `${fieldLabel} is required` });
         }
       }
 
@@ -118,9 +165,9 @@ export function generateZodSchema(fields: FieldConfig[]): z.ZodObject<any> {
       shape[field.name] = fieldSchema;
     }
 
-    return z.object(shape);
+    return z.object(shape).passthrough();
   } catch (error) {
     console.error('CRITICAL: Failed dynamically compiling Zod validator schema. Defaulting to permissive fallback object.', error);
-    return z.object({});
+    return z.object({}).passthrough();
   }
 }

@@ -11,6 +11,20 @@ type Params = {
 };
 
 /**
+ * Validates collection name format to prevent path traversal or injection.
+ */
+function isValidCollection(collection: string): boolean {
+  return typeof collection === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(collection);
+}
+
+/**
+ * Validates record ID parameter.
+ */
+function isValidRecordId(id: string): boolean {
+  return typeof id === 'string' && id.trim().length > 0 && id.length <= 128;
+}
+
+/**
  * Robust helper to retrieve user ID. Falls back to default admin or a dynamic sandbox user
  * to prevent API errors and allow headless API Explorer / cURL testing.
  */
@@ -46,11 +60,19 @@ async function getUserOrSandboxId(): Promise<string> {
  * GET: Retrieve all records for a collection
  */
 export async function GET(
-  request: NextRequest,
+  _request: NextRequest,
   { params }: Params
 ) {
   try {
     const { collection } = await params;
+
+    if (!isValidCollection(collection)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid collection identifier format' },
+        { status: 400 }
+      );
+    }
+
     const userId = await getUserOrSandboxId();
 
     let records;
@@ -75,7 +97,7 @@ export async function GET(
       });
 
       return NextResponse.json({ success: true, count: formatted.length, data: formatted });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Pulling records from Sandbox Memory for collection "${collection}".`);
       const sandboxRecords = sandboxDb.records[collection] || [];
       return NextResponse.json({ success: true, count: sandboxRecords.length, data: sandboxRecords });
@@ -97,8 +119,31 @@ export async function POST(
 ) {
   try {
     const { collection } = await params;
+
+    if (!isValidCollection(collection)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid collection identifier format' },
+        { status: 400 }
+      );
+    }
+
     const userId = await getUserOrSandboxId();
-    const body = await request.json();
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, error: 'Invalid JSON request body' },
+        { status: 400 }
+      );
+    }
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json(
+        { success: false, error: 'Request body must be a JSON object' },
+        { status: 400 }
+      );
+    }
 
     // Look up configuration to extract field constraints
     let appConfig;
@@ -106,7 +151,7 @@ export async function POST(
       appConfig = await prisma.appConfig.findFirst({
         where: { slug: collection, userId },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Pulling configuration schema from Sandbox Memory for collection "${collection}".`);
       appConfig = sandboxDb.configs.find((c) => c.slug === collection);
     }
@@ -116,7 +161,7 @@ export async function POST(
     if (appConfig?.config) {
       const fullConfig = appConfig.config as any;
       const fields = fullConfig.schema?.fields || fullConfig.fields || [];
-      
+
       if (fields.length > 0) {
         const zodValidator = generateZodSchema(fields);
         const validationResult = zodValidator.safeParse(body);
@@ -157,21 +202,24 @@ export async function POST(
         });
       }
 
-      return NextResponse.json({
-        success: true,
-        data: {
-          id: record.id,
-          ...validatedData,
-          createdAt: record.createdAt,
-          updatedAt: record.updatedAt,
+      return NextResponse.json(
+        {
+          success: true,
+          data: {
+            id: record.id,
+            ...validatedData,
+            createdAt: record.createdAt,
+            updatedAt: record.updatedAt,
+          },
         },
-      }, { status: 201 });
-    } catch (dbError: any) {
+        { status: 201 }
+      );
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Appending record inside Sandbox Memory for collection "${collection}".`);
       if (!sandboxDb.records[collection]) {
         sandboxDb.records[collection] = [];
       }
-      
+
       const mockRecordId = 'rec-mock-' + Math.random().toString(36).substr(2, 9);
       const mockRec = {
         id: mockRecordId,
@@ -187,10 +235,13 @@ export async function POST(
         executeWorkflows(appConfig.id, 'form_submit', mockRec);
       }
 
-      return NextResponse.json({
-        success: true,
-        data: mockRec,
-      }, { status: 201 });
+      return NextResponse.json(
+        {
+          success: true,
+          data: mockRec,
+        },
+        { status: 201 }
+      );
     }
   } catch (error: any) {
     return NextResponse.json(
@@ -209,15 +260,38 @@ export async function PUT(
 ) {
   try {
     const { collection } = await params;
+
+    if (!isValidCollection(collection)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid collection identifier format' },
+        { status: 400 }
+      );
+    }
+
     const userId = await getUserOrSandboxId();
-    const body = await request.json();
+    let body: any;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { success: false, error: 'Invalid JSON request body' },
+        { status: 400 }
+      );
+    }
+
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return NextResponse.json(
+        { success: false, error: 'Request body must be a JSON object' },
+        { status: 400 }
+      );
+    }
 
     const { searchParams } = new URL(request.url);
     const recordId = searchParams.get('id') || body.id;
 
-    if (!recordId) {
+    if (!recordId || !isValidRecordId(recordId)) {
       return NextResponse.json(
-        { success: false, error: 'Record ID is required (pass via URL param ?id=... or inside payload body)' },
+        { success: false, error: 'Valid Record ID is required (pass via URL param ?id=... or inside payload body)' },
         { status: 400 }
       );
     }
@@ -228,7 +302,7 @@ export async function PUT(
       existing = await prisma.record.findFirst({
         where: { id: recordId, collection, userId },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Finding record in Sandbox Memory for collection "${collection}".`);
       const sandboxRecords = sandboxDb.records[collection] || [];
       existing = sandboxRecords.find((r) => r.id === recordId);
@@ -246,7 +320,7 @@ export async function PUT(
       appConfig = await prisma.appConfig.findFirst({
         where: { slug: collection, userId },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline. Finding schema configurations inside Sandbox Memory for collection "${collection}".`);
       appConfig = sandboxDb.configs.find((c) => c.slug === collection);
     }
@@ -295,7 +369,7 @@ export async function PUT(
           updatedAt: updated.updatedAt,
         },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Merging record inside Sandbox Memory for collection "${collection}".`);
       const sandboxRecords = sandboxDb.records[collection] || [];
       const idx = sandboxRecords.findIndex((r) => r.id === recordId);
@@ -308,7 +382,7 @@ export async function PUT(
           updatedAt: new Date().toISOString(),
         };
         sandboxRecords[idx] = mergedData;
-        
+
         return NextResponse.json({
           success: true,
           data: mergedData,
@@ -337,14 +411,22 @@ export async function DELETE(
 ) {
   try {
     const { collection } = await params;
+
+    if (!isValidCollection(collection)) {
+      return NextResponse.json(
+        { success: false, error: 'Invalid collection identifier format' },
+        { status: 400 }
+      );
+    }
+
     const userId = await getUserOrSandboxId();
-    
+
     const { searchParams } = new URL(request.url);
     const recordId = searchParams.get('id');
 
-    if (!recordId) {
+    if (!recordId || !isValidRecordId(recordId)) {
       return NextResponse.json(
-        { success: false, error: 'Record ID parameter (?id=...) is required to perform deletion' },
+        { success: false, error: 'Valid Record ID parameter (?id=...) is required to perform deletion' },
         { status: 400 }
       );
     }
@@ -354,7 +436,7 @@ export async function DELETE(
       existing = await prisma.record.findFirst({
         where: { id: recordId, collection, userId },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Locating record to delete in Sandbox Memory for collection "${collection}".`);
       const sandboxRecords = sandboxDb.records[collection] || [];
       existing = sandboxRecords.find((r) => r.id === recordId);
@@ -371,7 +453,7 @@ export async function DELETE(
       await prisma.record.delete({
         where: { id: recordId },
       });
-    } catch (dbError: any) {
+    } catch {
       console.warn(`PostgreSQL database offline or unconfigured. Splicing record out of Sandbox Memory for collection "${collection}".`);
       const sandboxRecords = sandboxDb.records[collection] || [];
       const idx = sandboxRecords.findIndex((r) => r.id === recordId);
